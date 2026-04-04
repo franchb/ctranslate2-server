@@ -47,7 +47,7 @@ fn main() -> std::io::Result<()> {
                 models_config.push_str(&format!("path = \"{}\"\n", path.display()));
                 models_config.push_str(&format!("model_type = \"{}\"\n", model_type));
                 // models_config.push_str("target_lang = \"zho_Hans\"\n\n");
-                models_config.push_str("\n");
+                models_config.push('\n');
             }
         }
     }

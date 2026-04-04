@@ -225,9 +225,8 @@ impl ModelManager {
             };
 
             // Replicate the prefix for each prompt in the batch
-            let target_prefixes: Vec<Vec<String>> = std::iter::repeat(vec![target_lang.clone()])
-                .take(prompts.len())
-                .collect();
+            let target_prefixes: Vec<Vec<String>> =
+                std::iter::repeat_n(vec![target_lang.clone()], prompts.len()).collect();
 
             let start = std::time::Instant::now();
             let result = translator
