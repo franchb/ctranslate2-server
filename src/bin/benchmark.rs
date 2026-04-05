@@ -1,10 +1,14 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Result, bail};
 use clap::Parser;
 use ctranslate2_server::config::Args;
 use ctranslate2_server::translator::TranslationPipeline;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::LookupSpan;
 
 #[derive(Parser, Debug)]
 #[command(about = "Benchmark translation models through the production pipeline")]
@@ -29,12 +33,24 @@ struct BenchmarkArgs {
     /// Number of threads for translation
     #[arg(long, default_value = "4")]
     threads: usize,
+
+    /// Show per-stage profiling breakdown
+    #[arg(long)]
+    profile: bool,
 }
 
 struct ModelEntry {
     name: String,
     model_type: String,
     path: PathBuf,
+}
+
+#[derive(Clone, Default)]
+struct ProfileTiming {
+    dnt_protect_ms: f64,
+    inference_ms: f64,
+    dnt_restore_ms: f64,
+    glossary_ms: f64,
 }
 
 struct BenchmarkResult {
@@ -48,7 +64,65 @@ struct BenchmarkResult {
     avg_sentence_ms: f64,
     full_translation: String,
     sentence_translations: Vec<String>,
+    profile: Option<ProfileTiming>,
 }
+
+// --- Span timing layer ---
+
+#[derive(Clone)]
+struct SpanTimings(Arc<Mutex<HashMap<String, Vec<f64>>>>);
+
+impl SpanTimings {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(HashMap::new())))
+    }
+
+    fn take_averages(&self) -> HashMap<String, f64> {
+        let mut map = self.0.lock().unwrap();
+        let mut avgs = HashMap::new();
+        for (name, times) in map.drain() {
+            if !times.is_empty() {
+                avgs.insert(name, times.iter().sum::<f64>() / times.len() as f64);
+            }
+        }
+        avgs
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+}
+
+struct TimingLayer {
+    timings: SpanTimings,
+}
+
+impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> tracing_subscriber::Layer<S> for TimingLayer {
+    fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if let Some(span) = ctx.span(id) {
+            span.extensions_mut()
+                .insert(Instant::now());
+        }
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if let Some(span) = ctx.span(id) {
+            let name = span.name().to_string();
+            if let Some(start) = span.extensions_mut().remove::<Instant>() {
+                let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                self.timings
+                    .0
+                    .lock()
+                    .unwrap()
+                    .entry(name)
+                    .or_default()
+                    .push(elapsed_ms);
+            }
+        }
+    }
+}
+
+// --- Helpers ---
 
 fn parse_model_entry(s: &str) -> Result<ModelEntry> {
     let parts: Vec<&str> = s.splitn(3, ':').collect();
@@ -106,7 +180,6 @@ fn split_sentences(text: &str) -> Vec<String> {
     let mut sentences = Vec::new();
     let mut last = 0;
     for m in re.find_iter(text) {
-        // Include the punctuation in the sentence, split after it
         let end = m.end();
         let sentence = text[last..end].trim();
         if !sentence.is_empty() {
@@ -114,7 +187,6 @@ fn split_sentences(text: &str) -> Vec<String> {
         }
         last = end;
     }
-    // Remainder after last split
     let tail = text[last..].trim();
     if !tail.is_empty() {
         sentences.push(tail.to_string());
@@ -145,6 +217,7 @@ async fn benchmark_model(
     beam_size: usize,
     threads: usize,
     warm_runs: usize,
+    timings: Option<&SpanTimings>,
 ) -> Result<BenchmarkResult> {
     let disk_mb = dir_size_mb(&entry.path);
 
@@ -174,6 +247,11 @@ async fn benchmark_model(
     let full_translation = pipeline.translate(text).await?;
     let cold_full_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
 
+    // Clear any cold-run timings
+    if let Some(t) = timings {
+        t.clear();
+    }
+
     // Warm full-text
     let mut warm_times = Vec::with_capacity(warm_runs);
     for _ in 0..warm_runs {
@@ -183,6 +261,17 @@ async fn benchmark_model(
     }
     let warm_full_ms = mean(&warm_times);
     let warm_full_stdev = stdev(&warm_times);
+
+    // Collect profile from warm runs
+    let profile = timings.map(|t| {
+        let avgs = t.take_averages();
+        ProfileTiming {
+            dnt_protect_ms: avgs.get("dnt_protect").copied().unwrap_or(0.0),
+            inference_ms: avgs.get("ct2_inference").copied().unwrap_or(0.0),
+            dnt_restore_ms: avgs.get("dnt_restore").copied().unwrap_or(0.0),
+            glossary_ms: avgs.get("glossary_check").copied().unwrap_or(0.0),
+        }
+    });
 
     // Per-sentence warm
     let mut sentence_translations = Vec::with_capacity(sentences.len());
@@ -211,19 +300,42 @@ async fn benchmark_model(
         avg_sentence_ms: mean(&sentence_avg_times),
         full_translation,
         sentence_translations,
+        profile,
     })
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn".into()),
-        )
-        .init();
-
     let args = BenchmarkArgs::parse();
+
+    // Set up tracing: optional profiling layer + warning-level fmt
+    let timings = if args.profile {
+        Some(SpanTimings::new())
+    } else {
+        None
+    };
+
+    if let Some(ref t) = timings {
+        // When profiling, allow info-level spans from the translation pipeline
+        // so the timing layer can capture them, while keeping fmt output at warn
+        let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "ctranslate2_server=info,warn".into());
+        let timing_layer = TimingLayer {
+            timings: t.clone(),
+        };
+        let subscriber = tracing_subscriber::registry()
+            .with(timing_layer)
+            .with(tracing_subscriber::fmt::layer())
+            .with(env_filter);
+        tracing::subscriber::set_global_default(subscriber)?;
+    } else {
+        let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "warn".into());
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)?;
+    }
 
     let text = std::fs::read_to_string(&args.input)?;
     let text = text.trim();
@@ -237,8 +349,11 @@ async fn main() -> Result<()> {
 
     println!("Input: {} chars, {} sentences", text.len(), sentences.len());
     println!(
-        "Beam size: {}, warm runs: {}, threads: {}",
-        args.beam_size, args.warm_runs, args.threads
+        "Beam size: {}, warm runs: {}, threads: {}{}",
+        args.beam_size,
+        args.warm_runs,
+        args.threads,
+        if args.profile { ", profiling: ON" } else { "" },
     );
     println!("{}", "=".repeat(80));
 
@@ -254,8 +369,16 @@ async fn main() -> Result<()> {
             continue;
         }
 
-        match benchmark_model(entry, text, &sentences, args.beam_size, args.threads, args.warm_runs)
-            .await
+        match benchmark_model(
+            entry,
+            text,
+            &sentences,
+            args.beam_size,
+            args.threads,
+            args.warm_runs,
+            timings.as_ref(),
+        )
+        .await
         {
             Ok(r) => {
                 println!(
@@ -300,6 +423,36 @@ async fn main() -> Result<()> {
             r.warm_full_stdev,
             r.avg_sentence_ms,
         );
+    }
+
+    // Profile breakdown
+    if args.profile {
+        println!("\n{}", "=".repeat(80));
+        println!("PROFILE BREAKDOWN (avg of warm runs)");
+        println!("{}", "=".repeat(80));
+        println!(
+            "{:<18} {:>12} {:>12} {:>12} {:>12} {:>12}",
+            "Model", "DNT Prot", "Inference", "DNT Rest", "Glossary", "Total"
+        );
+        println!(
+            "{:<18} {:>12} {:>12} {:>12} {:>12} {:>12}",
+            "", "(ms)", "(ms)", "(ms)", "(ms)", "(ms)"
+        );
+        println!("{}", "-".repeat(80));
+        for r in &results {
+            if let Some(ref p) = r.profile {
+                let total = p.dnt_protect_ms + p.inference_ms + p.dnt_restore_ms + p.glossary_ms;
+                println!(
+                    "{:<18} {:>11.1}  {:>11.1}  {:>11.1}  {:>11.1}  {:>11.1}",
+                    r.name,
+                    p.dnt_protect_ms,
+                    p.inference_ms,
+                    p.dnt_restore_ms,
+                    p.glossary_ms,
+                    total,
+                );
+            }
+        }
     }
 
     // Translations

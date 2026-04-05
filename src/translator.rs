@@ -100,8 +100,12 @@ impl TranslationPipeline {
         }
 
         // Step 1: DNT protect
-        let (masked, stash) = self.dnt.protect(text);
-        tracing::debug!("DNT protected {} tokens", stash.len());
+        let (masked, stash) = {
+            let _span = tracing::info_span!("dnt_protect").entered();
+            let result = self.dnt.protect(text);
+            tracing::debug!("DNT protected {} tokens", result.1.len());
+            result
+        };
 
         // Step 2: Translate via CTranslate2 (or passthrough if no model)
         let translated = if let Some(ref translator) = self.translator {
@@ -111,6 +115,7 @@ impl TranslationPipeline {
             let model_type = self.model_type;
 
             tokio::task::spawn_blocking(move || {
+                let _span = tracing::info_span!("ct2_inference").entered();
                 let options = TranslationOptions {
                     beam_size,
                     repetition_penalty: 1.2,
@@ -159,16 +164,22 @@ impl TranslationPipeline {
         };
 
         // Step 3: DNT restore
-        let restored = self.dnt.restore(&translated, &stash);
+        let restored = {
+            let _span = tracing::info_span!("dnt_restore").entered();
+            self.dnt.restore(&translated, &stash)
+        };
 
         // Step 4: Glossary check (log-only)
-        let misses = self.glossary.check(text, &restored);
-        for miss in &misses {
-            tracing::warn!(
-                "glossary miss: source has {:?}, expected RU: {:?}",
-                miss.source_term,
-                miss.expected_translation,
-            );
+        {
+            let _span = tracing::info_span!("glossary_check").entered();
+            let misses = self.glossary.check(text, &restored);
+            for miss in &misses {
+                tracing::warn!(
+                    "glossary miss: source has {:?}, expected RU: {:?}",
+                    miss.source_term,
+                    miss.expected_translation,
+                );
+            }
         }
 
         Ok(restored)

@@ -18,7 +18,7 @@ exclude = [
 ]
 
 [features]
-default = []
+default = ["dnnl"]
 cuda = ["ct2rs/cuda"]
 cudnn = ["ct2rs/cudnn"]
 dnnl = ["ct2rs/dnnl"]
@@ -61,3 +61,7 @@ tempfile = "3"
 lto = true
 codegen-units = 1
 strip = true
+
+# TODO: remove once jkawamoto/onednn-src#? with lib64 fix is released
+[patch.crates-io]
+onednn-src = { git = "https://github.com/franchb/onednn-src.git", branch = "fix/lib64-install-path" }

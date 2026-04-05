@@ -358,7 +358,7 @@ checksum = "d0a5c400df2834b80a4c3327b3aad3a4c4cd4de0629063962b03235697506a28"
 [[package]]
 name = "ct2rs"
 version = "0.9.17"
-source = "git+https://github.com/franchb/ctranslate2-rs.git?branch=fix%2Fsentencepiece-gcc15#c8e83fae44246d71e959043a948af3246c5960be"
+source = "git+https://github.com/franchb/ctranslate2-rs.git?branch=fix%2Fsentencepiece-gcc15#e1d4c47cb7c4d36396a54771266fd8b96fec8572"
 dependencies = [
  "anyhow",
  "cmake",
@@ -1154,8 +1154,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "onednn-src"
 version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55ba4d04bf99fc21784d2629641613b1b00e470a30a3d2f0b14eaff0bc0e0d1d"
+source = "git+https://github.com/franchb/onednn-src.git?branch=fix%2Flib64-install-path#daf6743dcc48c04b9ea8a983179f0f860f0c85aa"
 dependencies = [
  "cmake",
 ]

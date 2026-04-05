@@ -1,6 +1,12 @@
 use clap::Parser;
 use std::path::PathBuf;
 
+fn default_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+}
+
 #[derive(Parser, Debug, Clone)]
 #[command(author, version, about = "CTranslate2 translation server")]
 pub struct Args {
@@ -16,8 +22,8 @@ pub struct Args {
     #[arg(long, env = "CT2_BEAM_SIZE", default_value = "4")]
     pub beam_size: usize,
 
-    /// Number of threads for translation
-    #[arg(long, env = "CT2_NUM_THREADS", default_value = "4")]
+    /// Number of threads for translation (defaults to available CPU count)
+    #[arg(long, env = "CT2_NUM_THREADS", default_value_t = default_threads())]
     pub num_threads: usize,
 
     /// Port to listen on

@@ -8,7 +8,10 @@ fn args_have_correct_defaults() {
     assert_eq!(args.host, "0.0.0.0");
     assert_eq!(args.compute_type, "int8");
     assert_eq!(args.beam_size, 4);
-    assert_eq!(args.num_threads, 4);
+    let expected_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    assert_eq!(args.num_threads, expected_threads);
     assert!(args.dnt_patterns_path.is_none());
     assert!(args.glossary_path.is_none());
     assert_eq!(args.model_type, "opus");
