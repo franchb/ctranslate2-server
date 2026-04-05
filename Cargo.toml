@@ -18,15 +18,17 @@ exclude = [
 ]
 
 [features]
-default = ["dnnl"]
-cuda = ["ct2rs/cuda"]
-cudnn = ["ct2rs/cudnn"]
-dnnl = ["ct2rs/dnnl"]
-mkl = ["ct2rs/mkl"]
-system-mkl = ["ct2rs/system-mkl"]
-openblas = ["ct2rs/openblas"]
-flash-attention = ["ct2rs/flash-attention"]
-tensor-parallel = ["ct2rs/tensor-parallel"]
+default = ["dnnl", "ct2"]
+ct2 = ["dep:ct2rs"]
+llamacpp = ["dep:llama-cpp-2"]
+cuda = ["ct2rs?/cuda"]
+cudnn = ["ct2rs?/cudnn"]
+dnnl = ["ct2rs?/dnnl"]
+mkl = ["ct2rs?/mkl"]
+system-mkl = ["ct2rs?/system-mkl"]
+openblas = ["ct2rs?/openblas"]
+flash-attention = ["ct2rs?/flash-attention"]
+tensor-parallel = ["ct2rs?/tensor-parallel"]
 
 [dependencies]
 aho-corasick = "1"
@@ -34,8 +36,10 @@ anyhow = "1.0.102"
 axum = "0.8.8"
 clap = { version = "4.6.0", features = ["derive", "env"] }
 # TODO: switch back to crates.io once jkawamoto/ctranslate2-rs#136 is released
-ct2rs = { git = "https://github.com/franchb/ctranslate2-rs.git", branch = "fix/sentencepiece-gcc15", features = ["sentencepiece", "tokenizers"] }
+ct2rs = { git = "https://github.com/franchb/ctranslate2-rs.git", branch = "fix/sentencepiece-gcc15", features = ["sentencepiece", "tokenizers"], optional = true }
+llama-cpp-2 = { git = "https://github.com/franchb/llama-cpp-rs.git", branch = "feat/nllb-backend", optional = true }
 regex = "1"
+sentencex = "0.1"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 snafu = "0.9.0"

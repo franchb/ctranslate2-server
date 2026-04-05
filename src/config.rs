@@ -14,7 +14,7 @@ pub struct Args {
     #[arg(long, env = "CT2_MODEL_PATH")]
     pub model_path: PathBuf,
 
-    /// Compute type for inference
+    /// Compute type for inference (ct2 backend only)
     #[arg(long, env = "CT2_COMPUTE_TYPE", default_value = "int8")]
     pub compute_type: String,
 
@@ -45,4 +45,24 @@ pub struct Args {
     /// Model type: "opus" for Helsinki-NLP/opus-mt, "nllb" for facebook/nllb
     #[arg(long, env = "CT2_MODEL_TYPE", default_value = "opus")]
     pub model_type: String,
+
+    /// Translation backend: "ct2" for CTranslate2, "llamacpp" for llama.cpp
+    #[arg(long, env = "CT2_BACKEND", default_value = "ct2")]
+    pub backend: String,
+
+    /// Target language code (e.g. "rus_Cyrl" for NLLB, ignored for Opus)
+    #[arg(long, env = "CT2_TARGET_LANG", default_value = "rus_Cyrl")]
+    pub target_lang: String,
+
+    /// Source language code (e.g. "eng_Latn" for NLLB, ignored for Opus)
+    #[arg(long, env = "CT2_SOURCE_LANG", default_value = "eng_Latn")]
+    pub source_lang: String,
+
+    /// Path to GGUF model file (llamacpp backend only)
+    #[arg(long, env = "LLAMA_MODEL_PATH")]
+    pub gguf_model_path: Option<PathBuf>,
+
+    /// Maximum tokens per chunk for text splitting
+    #[arg(long, env = "CT2_MAX_CHUNK_TOKENS", default_value = "450")]
+    pub max_chunk_tokens: usize,
 }

@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
-use ct2rs::sys::ComputeType;
-use ct2rs::tokenizers::auto::Tokenizer as AutoTokenizer;
-use ct2rs::{Config as Ct2Config, TranslationOptions, Translator};
 
+use crate::backend::{TranslateOptions, TranslationBackend};
+use crate::chunker;
 use crate::config::Args;
 use crate::dnt::DntEngine;
 use crate::glossary::Glossary;
@@ -15,29 +14,26 @@ pub enum ModelType {
     Nllb,
 }
 
-const NLLB_TARGET_LANG: &str = "rus_Cyrl";
-
 pub struct TranslationPipeline {
-    translator: Option<Arc<Translator<AutoTokenizer>>>,
+    backend: Option<Arc<dyn TranslationBackend>>,
     dnt: DntEngine,
     glossary: Glossary,
     beam_size: usize,
-    model_type: ModelType,
+    target_lang: String,
+    source_lang: String,
+    max_chunk_tokens: usize,
 }
 
-fn parse_compute_type(s: &str) -> ComputeType {
-    match s.to_lowercase().as_str() {
-        "int8" => ComputeType::INT8,
-        "int8_float32" => ComputeType::INT8_FLOAT32,
-        "int8_float16" => ComputeType::INT8_FLOAT16,
-        "int16" => ComputeType::INT16,
-        "float16" => ComputeType::FLOAT16,
-        "float32" => ComputeType::FLOAT32,
-        "auto" => ComputeType::AUTO,
-        other => {
-            tracing::warn!("Unknown compute type '{}', using default", other);
-            ComputeType::DEFAULT
-        }
+fn available_backends() -> String {
+    let mut backends = Vec::new();
+    #[cfg(feature = "ct2")]
+    backends.push("ct2");
+    #[cfg(feature = "llamacpp")]
+    backends.push("llamacpp");
+    if backends.is_empty() {
+        "none (enable 'ct2' or 'llamacpp' feature)".to_string()
+    } else {
+        backends.join(", ")
     }
 }
 
@@ -55,30 +51,38 @@ impl TranslationPipeline {
         let dnt = DntEngine::new(args.dnt_patterns_path.as_deref());
         let glossary = Glossary::new(args.glossary_path.as_deref());
 
-        let ct2_config = Ct2Config {
-            compute_type: parse_compute_type(&args.compute_type),
-            num_threads_per_replica: args.num_threads,
-            ..Default::default()
+        let backend: Arc<dyn TranslationBackend> = match args.backend.as_str() {
+            #[cfg(feature = "ct2")]
+            "ct2" => Arc::new(crate::backend::ct2::Ct2Backend::new(
+                &args.model_path,
+                model_type,
+                &args.compute_type,
+                args.num_threads,
+            )?),
+            #[cfg(feature = "llamacpp")]
+            "llamacpp" => Arc::new(crate::backend::llamacpp::LlamaCppBackend::new(
+                args.gguf_model_path
+                    .as_deref()
+                    .unwrap_or(&args.model_path),
+                &args.source_lang,
+                &args.target_lang,
+                args.num_threads,
+            )?),
+            other => bail!(
+                "Unknown backend '{}'. Available: {}",
+                other,
+                available_backends(),
+            ),
         };
 
-        tracing::info!(
-            "Loading {:?} model from {} (compute_type={}, threads={})",
-            model_type,
-            args.model_path.display(),
-            args.compute_type,
-            args.num_threads,
-        );
-
-        let translator = Translator::new(&args.model_path, &ct2_config)?;
-
-        tracing::info!("Model loaded successfully");
-
         Ok(Self {
-            translator: Some(Arc::new(translator)),
+            backend: Some(backend),
             dnt,
             glossary,
             beam_size: args.beam_size,
-            model_type,
+            target_lang: args.target_lang.clone(),
+            source_lang: args.source_lang.clone(),
+            max_chunk_tokens: args.max_chunk_tokens,
         })
     }
 
@@ -86,11 +90,13 @@ impl TranslationPipeline {
     /// translate() will pass text through DNT protect/restore without actual translation.
     pub fn without_model(dnt: DntEngine, glossary: Glossary) -> Self {
         Self {
-            translator: None,
+            backend: None,
             dnt,
             glossary,
             beam_size: 4,
-            model_type: ModelType::Opus,
+            target_lang: "rus_Cyrl".to_string(),
+            source_lang: "eng_Latn".to_string(),
+            max_chunk_tokens: 450,
         }
     }
 
@@ -107,51 +113,44 @@ impl TranslationPipeline {
             result
         };
 
-        // Step 2: Translate via CTranslate2 (or passthrough if no model)
-        let translated = if let Some(ref translator) = self.translator {
-            let translator = translator.clone();
+        // Step 2: Chunk text at sentence boundaries
+        let chunks = {
+            let _span = tracing::info_span!("chunk").entered();
+            let c = chunker::chunk_text(&masked, &self.source_lang, self.max_chunk_tokens);
+            tracing::debug!("Split into {} chunk(s)", c.len());
+            c
+        };
+
+        // Step 3: Translate each chunk via backend (or passthrough if no model)
+        let translated = if let Some(ref backend) = self.backend {
+            let backend = backend.clone();
             let beam_size = self.beam_size;
-            let masked_clone = masked.clone();
-            let model_type = self.model_type;
+            let target_lang = self.target_lang.clone();
 
             tokio::task::spawn_blocking(move || {
-                let _span = tracing::info_span!("ct2_inference").entered();
-                let options = TranslationOptions {
+                let _span = tracing::info_span!("inference").entered();
+                let options = TranslateOptions {
                     beam_size,
                     repetition_penalty: 1.2,
-                    no_repeat_ngram_size: 0,
                     max_decoding_length: 512,
-                    ..Default::default()
+                    target_lang,
                 };
 
                 let start = std::time::Instant::now();
-                let results = match model_type {
-                    ModelType::Opus => {
-                        translator.translate_batch(&[masked_clone.as_str()], &options, None)?
-                    }
-                    ModelType::Nllb => {
-                        let target_prefixes = vec![vec![NLLB_TARGET_LANG]];
-                        translator.translate_batch_with_target_prefix(
-                            &[masked_clone.as_str()],
-                            &target_prefixes,
-                            &options,
-                            None,
-                        )?
-                    }
-                };
+                let mut translated_chunks = Vec::with_capacity(chunks.len());
+                for chunk in &chunks {
+                    translated_chunks.push(backend.translate(chunk, &options)?);
+                }
                 let duration = start.elapsed();
 
-                let output = results
-                    .into_iter()
-                    .next()
-                    .map(|(s, _)| s)
-                    .unwrap_or_default();
+                let output = chunker::join_translations(&translated_chunks);
 
                 tracing::info!(
-                    "translated ({:?}) in {:.1}ms ({} chars → {} chars)",
-                    model_type,
+                    "translated ({}, {} chunk(s)) in {:.1}ms ({} chars → {} chars)",
+                    backend.name(),
+                    translated_chunks.len(),
                     duration.as_secs_f64() * 1000.0,
-                    masked_clone.len(),
+                    chunks.iter().map(|c| c.len()).sum::<usize>(),
                     output.len(),
                 );
 
@@ -163,13 +162,13 @@ impl TranslationPipeline {
             masked
         };
 
-        // Step 3: DNT restore
+        // Step 4: DNT restore
         let restored = {
             let _span = tracing::info_span!("dnt_restore").entered();
             self.dnt.restore(&translated, &stash)
         };
 
-        // Step 4: Glossary check (log-only)
+        // Step 5: Glossary check (log-only)
         {
             let _span = tracing::info_span!("glossary_check").entered();
             let misses = self.glossary.check(text, &restored);

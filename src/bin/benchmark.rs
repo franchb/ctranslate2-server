@@ -42,6 +42,7 @@ struct BenchmarkArgs {
 struct ModelEntry {
     name: String,
     model_type: String,
+    backend: String,
     path: PathBuf,
 }
 
@@ -125,18 +126,29 @@ impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> tracing_subscriber::Layer<
 // --- Helpers ---
 
 fn parse_model_entry(s: &str) -> Result<ModelEntry> {
-    let parts: Vec<&str> = s.splitn(3, ':').collect();
-    if parts.len() != 3 {
-        bail!(
-            "Invalid model spec '{}': expected name:type:path (e.g., opus-mt:opus:/path/to/model)",
-            s
-        );
+    let parts: Vec<&str> = s.splitn(4, ':').collect();
+    if parts.len() == 3 {
+        // Legacy format: name:type:path (defaults to ct2 backend)
+        return Ok(ModelEntry {
+            name: parts[0].to_string(),
+            model_type: parts[1].to_string(),
+            backend: "ct2".to_string(),
+            path: PathBuf::from(parts[2]),
+        });
     }
-    Ok(ModelEntry {
-        name: parts[0].to_string(),
-        model_type: parts[1].to_string(),
-        path: PathBuf::from(parts[2]),
-    })
+    if parts.len() == 4 {
+        // New format: name:type:backend:path
+        return Ok(ModelEntry {
+            name: parts[0].to_string(),
+            model_type: parts[1].to_string(),
+            backend: parts[2].to_string(),
+            path: PathBuf::from(parts[3]),
+        });
+    }
+    bail!(
+        "Invalid model spec '{}': expected name:type:backend:path (e.g., nllb-q8:nllb:llamacpp:/path/to/model.gguf)",
+        s
+    );
 }
 
 fn dir_size_mb(path: &Path) -> f64 {
@@ -175,23 +187,11 @@ fn read_rss_mb() -> Option<f64> {
 }
 
 fn split_sentences(text: &str) -> Vec<String> {
-    let re = regex::Regex::new(r"[.!?]\s+").unwrap();
-    let text = text.trim();
-    let mut sentences = Vec::new();
-    let mut last = 0;
-    for m in re.find_iter(text) {
-        let end = m.end();
-        let sentence = text[last..end].trim();
-        if !sentence.is_empty() {
-            sentences.push(sentence.to_string());
-        }
-        last = end;
-    }
-    let tail = text[last..].trim();
-    if !tail.is_empty() {
-        sentences.push(tail.to_string());
-    }
-    sentences
+    sentencex::segment("en", text.trim())
+        .into_iter()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn mean(values: &[f64]) -> f64 {
@@ -223,6 +223,11 @@ async fn benchmark_model(
 
     let rss_before = read_rss_mb().unwrap_or(0.0);
 
+    let gguf_model_path = if entry.backend == "llamacpp" {
+        Some(entry.path.clone())
+    } else {
+        None
+    };
     let args = Args {
         model_path: entry.path.clone(),
         compute_type: "int8".to_string(),
@@ -233,6 +238,11 @@ async fn benchmark_model(
         dnt_patterns_path: None,
         glossary_path: None,
         model_type: entry.model_type.clone(),
+        backend: entry.backend.clone(),
+        target_lang: "rus_Cyrl".to_string(),
+        source_lang: "eng_Latn".to_string(),
+        gguf_model_path,
+        max_chunk_tokens: 450,
     };
 
     let load_start = Instant::now();
@@ -267,7 +277,7 @@ async fn benchmark_model(
         let avgs = t.take_averages();
         ProfileTiming {
             dnt_protect_ms: avgs.get("dnt_protect").copied().unwrap_or(0.0),
-            inference_ms: avgs.get("ct2_inference").copied().unwrap_or(0.0),
+            inference_ms: avgs.get("inference").copied().unwrap_or(0.0),
             dnt_restore_ms: avgs.get("dnt_restore").copied().unwrap_or(0.0),
             glossary_ms: avgs.get("glossary_check").copied().unwrap_or(0.0),
         }

@@ -23,6 +23,11 @@ fn make_pipeline() -> TranslationPipeline {
         dnt_patterns_path: None,
         glossary_path: None,
         model_type: "opus".to_string(),
+        backend: "ct2".to_string(),
+        target_lang: "rus_Cyrl".to_string(),
+        source_lang: "eng_Latn".to_string(),
+        gguf_model_path: None,
+        max_chunk_tokens: 450,
     };
     TranslationPipeline::from_args(&args).expect("Failed to load model")
 }

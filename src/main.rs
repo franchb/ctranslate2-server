@@ -2,7 +2,6 @@ use clap::Parser;
 use ctranslate2_server::{
     app,
     config::Args,
-    model::ModelManager,
     state::AppState,
     translator::TranslationPipeline,
 };
@@ -24,21 +23,23 @@ async fn main() {
         .init();
 
     tracing::info!(
-        "Starting with model_path={}, compute_type={}, beam_size={}, threads={}",
+        "Starting with backend={}, model_path={}, compute_type={}, beam_size={}, threads={}, target_lang={}",
+        args.backend,
         args.model_path.display(),
         args.compute_type,
         args.beam_size,
         args.num_threads,
+        args.target_lang,
     );
 
     // Initialize translation pipeline (loads model, compiles regexes, builds glossary)
     let pipeline = TranslationPipeline::from_args(&args).expect("Failed to initialize pipeline");
 
-    // ModelManager with default config for OpenAI endpoint backward compat
-    let model_manager = Arc::new(ModelManager::new(Default::default()));
-
     let state = AppState {
-        model_manager,
+        #[cfg(feature = "ct2")]
+        model_manager: Arc::new(
+            ctranslate2_server::model::ModelManager::new(Default::default()),
+        ),
         pipeline: Some(Arc::new(pipeline)),
     };
 
