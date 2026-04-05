@@ -1,0 +1,12 @@
+{
+  "advanced persistent threat": "продвинутая постоянная угроза",
+  "indicators of compromise": "индикаторы компрометации",
+  "lateral movement": "горизонтальное перемещение",
+  "command and control": "управление и контроль",
+  "data exfiltration": "утечка данных",
+  "privilege escalation chain": "цепочка повышения привилегий",
+  "security operations center": "центр мониторинга безопасности",
+  "incident response": "реагирование на инциденты",
+  "threat intelligence": "анализ угроз",
+  "attack surface": "поверхность атаки"
+}

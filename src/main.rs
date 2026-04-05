@@ -1,9 +1,10 @@
 use clap::Parser;
 use ctranslate2_server::{
     app,
-    config::{AppConfig, Args},
+    config::Args,
     model::ModelManager,
     state::AppState,
+    translator::TranslationPipeline,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -12,7 +13,6 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
-    let config = AppConfig::load(Some(args)).expect("Failed to load configuration");
 
     // Initialize tracing
     tracing_subscriber::registry()
@@ -23,14 +23,30 @@ async fn main() {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    let model_manager = Arc::new(ModelManager::new(config.clone()));
-    let state = AppState { model_manager };
+    tracing::info!(
+        "Starting with model_path={}, compute_type={}, beam_size={}, threads={}",
+        args.model_path.display(),
+        args.compute_type,
+        args.beam_size,
+        args.num_threads,
+    );
 
-    let addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port)
+    // Initialize translation pipeline (loads model, compiles regexes, builds glossary)
+    let pipeline = TranslationPipeline::from_args(&args).expect("Failed to initialize pipeline");
+
+    // ModelManager with default config for OpenAI endpoint backward compat
+    let model_manager = Arc::new(ModelManager::new(Default::default()));
+
+    let state = AppState {
+        model_manager,
+        pipeline: Some(Arc::new(pipeline)),
+    };
+
+    let addr: SocketAddr = format!("{}:{}", args.host, args.port)
         .parse()
         .expect("Invalid address");
 
-    tracing::info!("listening on {}", addr);
+    tracing::info!("Listening on {}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app(state)).await.unwrap();

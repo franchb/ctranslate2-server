@@ -1,0 +1,14 @@
+[
+  {
+    "name": "komrad_id",
+    "pattern": "KOMRAD-\\d+"
+  },
+  {
+    "name": "bdu_id",
+    "pattern": "BDU:\\d{4}-\\d{5}"
+  },
+  {
+    "name": "mitre_attack_id",
+    "pattern": "T\\d{4}(?:\\.\\d{3})?"
+  }
+]

@@ -1,32 +1,53 @@
-use ctranslate2_server::config::AppConfig;
+use ctranslate2_server::config::Args;
 
 #[test]
-fn default_config_is_correct() {
-    let config = AppConfig::default();
-    assert_eq!(config.server.port, 8080);
-    assert_eq!(config.server.host, "0.0.0.0");
+fn args_have_correct_defaults() {
+    // Simulate CLI with only required arg
+    let args = Args::parse_from(["test", "--model-path", "/tmp/model"]);
+    assert_eq!(args.port, 8080);
+    assert_eq!(args.host, "0.0.0.0");
+    assert_eq!(args.compute_type, "int8");
+    assert_eq!(args.beam_size, 4);
+    assert_eq!(args.num_threads, 4);
+    assert!(args.dnt_patterns_path.is_none());
+    assert!(args.glossary_path.is_none());
 }
 
 #[test]
-fn env_vars_override_defaults() {
-    unsafe { std::env::set_var("SERVER_PORT", "9090") };
-    let config = AppConfig::load(None).unwrap();
-    assert_eq!(config.server.port, 9090);
-    // Cleanup
-    unsafe { std::env::remove_var("SERVER_PORT") };
+fn args_parse_all_options() {
+    let args = Args::parse_from([
+        "test",
+        "--model-path",
+        "/models/opus-mt",
+        "--compute-type",
+        "float32",
+        "--beam-size",
+        "8",
+        "--num-threads",
+        "2",
+        "--port",
+        "9090",
+        "--host",
+        "127.0.0.1",
+        "--dnt-patterns-path",
+        "/config/dnt.json",
+        "--glossary-path",
+        "/config/glossary.json",
+    ]);
+    assert_eq!(args.model_path.to_str().unwrap(), "/models/opus-mt");
+    assert_eq!(args.compute_type, "float32");
+    assert_eq!(args.beam_size, 8);
+    assert_eq!(args.num_threads, 2);
+    assert_eq!(args.port, 9090);
+    assert_eq!(args.host, "127.0.0.1");
+    assert_eq!(
+        args.dnt_patterns_path.unwrap().to_str().unwrap(),
+        "/config/dnt.json"
+    );
+    assert_eq!(
+        args.glossary_path.unwrap().to_str().unwrap(),
+        "/config/glossary.json"
+    );
 }
 
-#[test]
-fn cli_args_override_everything() {
-    use ctranslate2_server::config::Args;
-    let args = Args {
-        host: None,
-        port: Some(7070),
-        config: "config.toml".into(),
-    };
-    unsafe { std::env::set_var("SERVER_PORT", "9090") };
-    let config = AppConfig::load(Some(args)).unwrap();
-    assert_eq!(config.server.port, 7070);
-    // Cleanup
-    unsafe { std::env::remove_var("SERVER_PORT") };
-}
+use clap::Parser;

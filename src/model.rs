@@ -6,14 +6,54 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-use crate::config::AppConfig;
-
 #[derive(Debug, Clone, Default)]
 pub struct GenerationParams {
     pub target_lang: Option<String>,
     pub beam_size: Option<usize>,
     pub repetition_penalty: Option<f32>,
     pub no_repeat_ngram_size: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModelSpec {
+    pub path: String,
+    pub model_type: String,
+    pub tokenizer_path: Option<String>,
+    pub target_lang: Option<String>,
+    pub device: Option<String>,
+    pub device_indices: Option<Vec<i32>>,
+    pub beam_size: Option<usize>,
+    pub repetition_penalty: Option<f32>,
+    pub no_repeat_ngram_size: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelManagerConfig {
+    pub models: HashMap<String, ModelSpec>,
+    pub aliases: HashMap<String, String>,
+    pub default_model: String,
+    pub target_lang: String,
+    pub device: String,
+    pub device_indices: Vec<i32>,
+    pub beam_size: usize,
+    pub repetition_penalty: f32,
+    pub no_repeat_ngram_size: usize,
+}
+
+impl Default for ModelManagerConfig {
+    fn default() -> Self {
+        Self {
+            models: HashMap::new(),
+            aliases: HashMap::new(),
+            default_model: "nllb".to_string(),
+            target_lang: "eng_Latn".to_string(),
+            device: "cpu".to_string(),
+            device_indices: vec![0],
+            beam_size: 5,
+            repetition_penalty: 1.2,
+            no_repeat_ngram_size: 0,
+        }
+    }
 }
 
 #[derive(Debug, Snafu)]
@@ -47,11 +87,11 @@ pub enum ModelError {
 
 pub struct ModelManager {
     translators: Arc<RwLock<HashMap<String, Arc<Translator<AutoTokenizer>>>>>,
-    config: AppConfig,
+    config: ModelManagerConfig,
 }
 
 impl ModelManager {
-    pub fn new(config: AppConfig) -> Self {
+    pub fn new(config: ModelManagerConfig) -> Self {
         Self {
             translators: Arc::new(RwLock::new(HashMap::new())),
             config,
@@ -71,27 +111,22 @@ impl ModelManager {
     }
 
     pub fn resolve_model_name(&self, name: &str) -> String {
-        // 1. Check if it's an alias
         if let Some(real_name) = self.config.aliases.get(name) {
             return real_name.clone();
         }
-        // 2. Check if it's the default request
         if name == "default" || name.is_empty() {
             return self.config.default_model.clone();
         }
-        // 3. Return as is
         name.to_string()
     }
 
     pub async fn load_model(&self, name: &str) -> Result<(), ModelError> {
         let resolved_name = self.resolve_model_name(name);
 
-        // Check if already loaded
         if self.translators.read().await.contains_key(&resolved_name) {
             return Ok(());
         }
 
-        // Get config
         let spec = self
             .config
             .models
@@ -101,25 +136,20 @@ impl ModelManager {
             })?;
 
         let model_path = PathBuf::from(&spec.path);
-
-        // Resolve device settings
         let device_str = spec.device.as_ref().unwrap_or(&self.config.device);
         let device = Self::parse_device(device_str);
-
         let device_indices = spec
             .device_indices
             .as_ref()
             .unwrap_or(&self.config.device_indices);
 
         tracing::info!(
-            "Loading model '{}' on device: {:?} (config: '{}'), indices: {:?}",
+            "Loading model '{}' on device: {:?}, indices: {:?}",
             resolved_name,
             device,
-            device_str,
             device_indices
         );
 
-        // CTranslate2 loading is blocking
         let model_path_clone = model_path.clone();
         let ct2_config = Ct2Config {
             device,
@@ -158,7 +188,6 @@ impl ModelManager {
     ) -> Result<Arc<Translator<AutoTokenizer>>, ModelError> {
         let resolved_name = self.resolve_model_name(name);
 
-        // 1. Check if already loaded
         {
             let translators = self.translators.read().await;
             if let Some(translator) = translators.get(&resolved_name) {
@@ -166,11 +195,9 @@ impl ModelManager {
             }
         }
 
-        // 2. Try to load if not loaded (Lazy loading)
         tracing::info!("Lazy loading model: {}", resolved_name);
         self.load_model(&resolved_name).await?;
 
-        // 3. Get after load
         let translators = self.translators.read().await;
         translators
             .get(&resolved_name)
@@ -189,28 +216,23 @@ impl ModelManager {
         let resolved_name = self.resolve_model_name(name);
         let translator = self.get_translator(name).await?;
 
-        // Resolve config
         let model_spec = self.config.models.get(&resolved_name);
 
-        // 1. Target Lang
         let target_lang = params
             .target_lang
             .or_else(|| model_spec.and_then(|m| m.target_lang.clone()))
             .unwrap_or_else(|| self.config.target_lang.clone());
 
-        // 2. Beam Size
         let beam_size = params
             .beam_size
             .or_else(|| model_spec.and_then(|m| m.beam_size))
             .unwrap_or(self.config.beam_size);
 
-        // 3. Repetition Penalty
         let repetition_penalty = params
             .repetition_penalty
             .or_else(|| model_spec.and_then(|m| m.repetition_penalty))
             .unwrap_or(self.config.repetition_penalty);
 
-        // 4. No Repeat Ngram Size
         let no_repeat_ngram_size = params
             .no_repeat_ngram_size
             .or_else(|| model_spec.and_then(|m| m.no_repeat_ngram_size))
@@ -224,7 +246,6 @@ impl ModelManager {
                 ..Default::default()
             };
 
-            // Replicate the prefix for each prompt in the batch
             let target_prefixes: Vec<Vec<String>> =
                 std::iter::repeat_n(vec![target_lang.clone()], prompts.len()).collect();
 
@@ -236,8 +257,7 @@ impl ModelManager {
             match result {
                 Ok(results) => {
                     let texts: Vec<String> = results.iter().map(|(s, _)| s.clone()).collect();
-                    
-                    // Log stats similar to llama.cpp
+
                     let total_input_chars: usize = prompts.iter().map(|p| p.len()).sum();
                     let total_output_chars: usize = texts.iter().map(|t| t.len()).sum();
                     let chars_per_sec = if duration.as_secs_f64() > 0.0 {
@@ -247,7 +267,7 @@ impl ModelManager {
                     };
 
                     tracing::info!(
-                        "llama_print_timings: total time = {:.2} ms / {} runs ({} input chars, {} output chars, {:.2} chars/s)",
+                        "total time = {:.2} ms / {} runs ({} input chars, {} output chars, {:.2} chars/s)",
                         duration.as_secs_f64() * 1000.0,
                         prompts.len(),
                         total_input_chars,
