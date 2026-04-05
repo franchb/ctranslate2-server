@@ -11,6 +11,7 @@ fn args_have_correct_defaults() {
     assert_eq!(args.num_threads, 4);
     assert!(args.dnt_patterns_path.is_none());
     assert!(args.glossary_path.is_none());
+    assert_eq!(args.model_type, "opus");
 }
 
 #[test]
@@ -33,6 +34,8 @@ fn args_parse_all_options() {
         "/config/dnt.json",
         "--glossary-path",
         "/config/glossary.json",
+        "--model-type",
+        "nllb",
     ]);
     assert_eq!(args.model_path.to_str().unwrap(), "/models/opus-mt");
     assert_eq!(args.compute_type, "float32");
@@ -48,6 +51,7 @@ fn args_parse_all_options() {
         args.glossary_path.unwrap().to_str().unwrap(),
         "/config/glossary.json"
     );
+    assert_eq!(args.model_type, "nllb");
 }
 
 use clap::Parser;

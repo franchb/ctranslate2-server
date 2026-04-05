@@ -1,0 +1,326 @@
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Result, bail};
+use clap::Parser;
+use ctranslate2_server::config::Args;
+use ctranslate2_server::translator::TranslationPipeline;
+
+#[derive(Parser, Debug)]
+#[command(about = "Benchmark translation models through the production pipeline")]
+struct BenchmarkArgs {
+    /// Input text file to translate
+    #[arg(long)]
+    input: PathBuf,
+
+    /// Models to benchmark, comma-separated as name:type:path
+    /// Example: opus-mt:opus:/path/to/opus,nllb-600m:nllb:/path/to/nllb
+    #[arg(long, value_delimiter = ',')]
+    models: Vec<String>,
+
+    /// Beam size for beam search
+    #[arg(long, default_value = "4")]
+    beam_size: usize,
+
+    /// Number of warm runs to average
+    #[arg(long, default_value = "5")]
+    warm_runs: usize,
+
+    /// Number of threads for translation
+    #[arg(long, default_value = "4")]
+    threads: usize,
+}
+
+struct ModelEntry {
+    name: String,
+    model_type: String,
+    path: PathBuf,
+}
+
+struct BenchmarkResult {
+    name: String,
+    disk_mb: f64,
+    rss_model_mb: f64,
+    load_time_s: f64,
+    cold_full_ms: f64,
+    warm_full_ms: f64,
+    warm_full_stdev: f64,
+    avg_sentence_ms: f64,
+    full_translation: String,
+    sentence_translations: Vec<String>,
+}
+
+fn parse_model_entry(s: &str) -> Result<ModelEntry> {
+    let parts: Vec<&str> = s.splitn(3, ':').collect();
+    if parts.len() != 3 {
+        bail!(
+            "Invalid model spec '{}': expected name:type:path (e.g., opus-mt:opus:/path/to/model)",
+            s
+        );
+    }
+    Ok(ModelEntry {
+        name: parts[0].to_string(),
+        model_type: parts[1].to_string(),
+        path: PathBuf::from(parts[2]),
+    })
+}
+
+fn dir_size_mb(path: &Path) -> f64 {
+    let mut total: u64 = 0;
+    if let Ok(entries) = walkdir(path) {
+        for size in entries {
+            total += size;
+        }
+    }
+    total as f64 / (1024.0 * 1024.0)
+}
+
+fn walkdir(path: &Path) -> Result<Vec<u64>> {
+    let mut sizes = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_file() {
+            sizes.push(entry.metadata()?.len());
+        } else if ft.is_dir() {
+            sizes.extend(walkdir(&entry.path())?);
+        }
+    }
+    Ok(sizes)
+}
+
+fn read_rss_mb() -> Option<f64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: f64 = rest.trim().trim_end_matches(" kB").trim().parse().ok()?;
+            return Some(kb / 1024.0);
+        }
+    }
+    None
+}
+
+fn split_sentences(text: &str) -> Vec<String> {
+    let re = regex::Regex::new(r"[.!?]\s+").unwrap();
+    let text = text.trim();
+    let mut sentences = Vec::new();
+    let mut last = 0;
+    for m in re.find_iter(text) {
+        // Include the punctuation in the sentence, split after it
+        let end = m.end();
+        let sentence = text[last..end].trim();
+        if !sentence.is_empty() {
+            sentences.push(sentence.to_string());
+        }
+        last = end;
+    }
+    // Remainder after last split
+    let tail = text[last..].trim();
+    if !tail.is_empty() {
+        sentences.push(tail.to_string());
+    }
+    sentences
+}
+
+fn mean(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
+fn stdev(values: &[f64]) -> f64 {
+    if values.len() < 2 {
+        return 0.0;
+    }
+    let m = mean(values);
+    let variance = values.iter().map(|v| (v - m).powi(2)).sum::<f64>() / (values.len() - 1) as f64;
+    variance.sqrt()
+}
+
+async fn benchmark_model(
+    entry: &ModelEntry,
+    text: &str,
+    sentences: &[String],
+    beam_size: usize,
+    threads: usize,
+    warm_runs: usize,
+) -> Result<BenchmarkResult> {
+    let disk_mb = dir_size_mb(&entry.path);
+
+    let rss_before = read_rss_mb().unwrap_or(0.0);
+
+    let args = Args {
+        model_path: entry.path.clone(),
+        compute_type: "int8".to_string(),
+        beam_size,
+        num_threads: threads,
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        dnt_patterns_path: None,
+        glossary_path: None,
+        model_type: entry.model_type.clone(),
+    };
+
+    let load_start = Instant::now();
+    let pipeline = TranslationPipeline::from_args(&args)?;
+    let load_time_s = load_start.elapsed().as_secs_f64();
+
+    let rss_after = read_rss_mb().unwrap_or(0.0);
+    let rss_model_mb = rss_after - rss_before;
+
+    // Cold full-text
+    let cold_start = Instant::now();
+    let full_translation = pipeline.translate(text).await?;
+    let cold_full_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+
+    // Warm full-text
+    let mut warm_times = Vec::with_capacity(warm_runs);
+    for _ in 0..warm_runs {
+        let start = Instant::now();
+        pipeline.translate(text).await?;
+        warm_times.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    let warm_full_ms = mean(&warm_times);
+    let warm_full_stdev = stdev(&warm_times);
+
+    // Per-sentence warm
+    let mut sentence_translations = Vec::with_capacity(sentences.len());
+    let mut sentence_avg_times = Vec::with_capacity(sentences.len());
+
+    for sent in sentences {
+        let mut times = Vec::with_capacity(warm_runs);
+        let mut translated = String::new();
+        for _ in 0..warm_runs {
+            let start = Instant::now();
+            translated = pipeline.translate(sent).await?;
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        sentence_avg_times.push(mean(&times));
+        sentence_translations.push(translated);
+    }
+
+    Ok(BenchmarkResult {
+        name: entry.name.clone(),
+        disk_mb,
+        rss_model_mb,
+        load_time_s,
+        cold_full_ms,
+        warm_full_ms,
+        warm_full_stdev,
+        avg_sentence_ms: mean(&sentence_avg_times),
+        full_translation,
+        sentence_translations,
+    })
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn".into()),
+        )
+        .init();
+
+    let args = BenchmarkArgs::parse();
+
+    let text = std::fs::read_to_string(&args.input)?;
+    let text = text.trim();
+    let sentences = split_sentences(text);
+
+    let entries: Vec<ModelEntry> = args
+        .models
+        .iter()
+        .map(|s| parse_model_entry(s))
+        .collect::<Result<_>>()?;
+
+    println!("Input: {} chars, {} sentences", text.len(), sentences.len());
+    println!(
+        "Beam size: {}, warm runs: {}, threads: {}",
+        args.beam_size, args.warm_runs, args.threads
+    );
+    println!("{}", "=".repeat(80));
+
+    let mut results = Vec::new();
+    for entry in &entries {
+        println!("\n--- {} ({}) ---", entry.name, entry.model_type);
+
+        if !entry.path.exists() {
+            eprintln!(
+                "  SKIP — model dir not found: {}",
+                entry.path.display()
+            );
+            continue;
+        }
+
+        match benchmark_model(entry, text, &sentences, args.beam_size, args.threads, args.warm_runs)
+            .await
+        {
+            Ok(r) => {
+                println!(
+                    "  Loaded in {:.1}s, RSS +{:.0} MB",
+                    r.load_time_s, r.rss_model_mb
+                );
+                results.push(r);
+            }
+            Err(e) => {
+                eprintln!("  ERROR — {}", e);
+            }
+        }
+    }
+
+    if results.is_empty() {
+        println!("\nNo models available to benchmark.");
+        return Ok(());
+    }
+
+    // Summary table
+    println!("\n{}", "=".repeat(80));
+    println!("BENCHMARK RESULTS");
+    println!("{}", "=".repeat(80));
+    println!(
+        "{:<18} {:>8} {:>8} {:>7} {:>9} {:>9} {:>9}",
+        "Model", "Disk", "RAM", "Load", "Cold", "Warm", "Avg/Sent"
+    );
+    println!(
+        "{:<18} {:>8} {:>8} {:>7} {:>9} {:>9} {:>9}",
+        "", "(MB)", "(MB)", "(s)", "(ms)", "(ms)", "(ms)"
+    );
+    println!("{}", "-".repeat(80));
+    for r in &results {
+        println!(
+            "{:<18} {:>7.0}  {:>7.0}  {:>6.1}  {:>8.0}  {:>5.0}\u{00b1}{:<3.0} {:>8.0}",
+            r.name,
+            r.disk_mb,
+            r.rss_model_mb,
+            r.load_time_s,
+            r.cold_full_ms,
+            r.warm_full_ms,
+            r.warm_full_stdev,
+            r.avg_sentence_ms,
+        );
+    }
+
+    // Translations
+    println!("\n{}", "=".repeat(80));
+    println!("TRANSLATIONS (full text)");
+    println!("{}", "=".repeat(80));
+    for r in &results {
+        println!("\n--- {} ---", r.name);
+        println!("{}", r.full_translation);
+    }
+
+    // Per-sentence comparison
+    println!("\n{}", "=".repeat(80));
+    println!("PER-SENTENCE COMPARISON");
+    println!("{}", "=".repeat(80));
+    for (i, sent) in sentences.iter().enumerate() {
+        println!("\n[EN] {}", sent);
+        for r in &results {
+            println!("  [{:<16}] {}", r.name, r.sentence_translations[i]);
+        }
+    }
+
+    Ok(())
+}

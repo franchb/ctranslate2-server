@@ -35,4 +35,8 @@ pub struct Args {
     /// Path to custom glossary JSON file
     #[arg(long, env = "CT2_GLOSSARY_PATH")]
     pub glossary_path: Option<PathBuf>,
+
+    /// Model type: "opus" for Helsinki-NLP/opus-mt, "nllb" for facebook/nllb
+    #[arg(long, env = "CT2_MODEL_TYPE", default_value = "opus")]
+    pub model_type: String,
 }

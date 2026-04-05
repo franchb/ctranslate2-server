@@ -14,7 +14,8 @@ WORKDIR /app
 # Cache dependencies
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && \
-    mkdir -p src/bin && echo 'fn main() {}' > src/bin/config_generator.rs
+    mkdir -p src/bin && echo 'fn main() {}' > src/bin/config_generator.rs && \
+    echo 'fn main() {}' > src/bin/benchmark.rs
 RUN cargo build --release --bin ctranslate2-server 2>/dev/null || true
 RUN rm -rf src
 

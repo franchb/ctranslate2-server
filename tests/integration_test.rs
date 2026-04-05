@@ -22,6 +22,7 @@ fn make_pipeline() -> TranslationPipeline {
         host: "127.0.0.1".to_string(),
         dnt_patterns_path: None,
         glossary_path: None,
+        model_type: "opus".to_string(),
     };
     TranslationPipeline::from_args(&args).expect("Failed to load model")
 }

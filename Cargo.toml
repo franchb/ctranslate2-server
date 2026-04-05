@@ -34,7 +34,7 @@ anyhow = "1.0.102"
 axum = "0.8.8"
 clap = { version = "4.6.0", features = ["derive", "env"] }
 # TODO: switch back to crates.io once jkawamoto/ctranslate2-rs#136 is released
-ct2rs = { git = "https://github.com/franchb/ctranslate2-rs.git", branch = "fix/sentencepiece-gcc15", features = ["sentencepiece"] }
+ct2rs = { git = "https://github.com/franchb/ctranslate2-rs.git", branch = "fix/sentencepiece-gcc15", features = ["sentencepiece", "tokenizers"] }
 regex = "1"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"

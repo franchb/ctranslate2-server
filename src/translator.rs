@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use ct2rs::sys::ComputeType;
 use ct2rs::tokenizers::auto::Tokenizer as AutoTokenizer;
 use ct2rs::{Config as Ct2Config, TranslationOptions, Translator};
@@ -9,11 +9,20 @@ use crate::config::Args;
 use crate::dnt::DntEngine;
 use crate::glossary::Glossary;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ModelType {
+    Opus,
+    Nllb,
+}
+
+const NLLB_TARGET_LANG: &str = "rus_Cyrl";
+
 pub struct TranslationPipeline {
     translator: Option<Arc<Translator<AutoTokenizer>>>,
     dnt: DntEngine,
     glossary: Glossary,
     beam_size: usize,
+    model_type: ModelType,
 }
 
 fn parse_compute_type(s: &str) -> ComputeType {
@@ -32,8 +41,17 @@ fn parse_compute_type(s: &str) -> ComputeType {
     }
 }
 
+pub fn parse_model_type(s: &str) -> Result<ModelType> {
+    match s.to_lowercase().as_str() {
+        "opus" => Ok(ModelType::Opus),
+        "nllb" => Ok(ModelType::Nllb),
+        other => bail!("Unknown model type '{}', expected 'opus' or 'nllb'", other),
+    }
+}
+
 impl TranslationPipeline {
     pub fn from_args(args: &Args) -> Result<Self> {
+        let model_type = parse_model_type(&args.model_type)?;
         let dnt = DntEngine::new(args.dnt_patterns_path.as_deref());
         let glossary = Glossary::new(args.glossary_path.as_deref());
 
@@ -44,7 +62,8 @@ impl TranslationPipeline {
         };
 
         tracing::info!(
-            "Loading model from {} (compute_type={}, threads={})",
+            "Loading {:?} model from {} (compute_type={}, threads={})",
+            model_type,
             args.model_path.display(),
             args.compute_type,
             args.num_threads,
@@ -59,6 +78,7 @@ impl TranslationPipeline {
             dnt,
             glossary,
             beam_size: args.beam_size,
+            model_type,
         })
     }
 
@@ -70,6 +90,7 @@ impl TranslationPipeline {
             dnt,
             glossary,
             beam_size: 4,
+            model_type: ModelType::Opus,
         }
     }
 
@@ -87,18 +108,32 @@ impl TranslationPipeline {
             let translator = translator.clone();
             let beam_size = self.beam_size;
             let masked_clone = masked.clone();
+            let model_type = self.model_type;
 
             tokio::task::spawn_blocking(move || {
                 let options = TranslationOptions {
                     beam_size,
                     repetition_penalty: 1.2,
                     no_repeat_ngram_size: 0,
+                    max_decoding_length: 512,
                     ..Default::default()
                 };
 
                 let start = std::time::Instant::now();
-                let results =
-                    translator.translate_batch(&[masked_clone.as_str()], &options, None)?;
+                let results = match model_type {
+                    ModelType::Opus => {
+                        translator.translate_batch(&[masked_clone.as_str()], &options, None)?
+                    }
+                    ModelType::Nllb => {
+                        let target_prefixes = vec![vec![NLLB_TARGET_LANG]];
+                        translator.translate_batch_with_target_prefix(
+                            &[masked_clone.as_str()],
+                            &target_prefixes,
+                            &options,
+                            None,
+                        )?
+                    }
+                };
                 let duration = start.elapsed();
 
                 let output = results
@@ -108,7 +143,8 @@ impl TranslationPipeline {
                     .unwrap_or_default();
 
                 tracing::info!(
-                    "translated in {:.1}ms ({} chars → {} chars)",
+                    "translated ({:?}) in {:.1}ms ({} chars → {} chars)",
+                    model_type,
                     duration.as_secs_f64() * 1000.0,
                     masked_clone.len(),
                     output.len(),
