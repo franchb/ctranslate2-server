@@ -1,0 +1,63 @@
+# Multi-stage build: builds ctranslate2-server with llama.cpp backend
+# optimized for the host CPU (AVX-512, VNNI, AMX on Intel Xeon).
+#
+# Build ON the target server for GGML_NATIVE=ON to detect the correct CPU:
+#   docker build -f Dockerfile.llamacpp -t ct2s-llamacpp .
+#
+# Run:
+#   docker run --rm -v /path/to/models:/models -p 8080:8080 \
+#     ct2s-llamacpp --model-path /models/nllb-1.3b-q8_0.gguf
+#
+# Benchmark:
+#   docker run --rm -v /path/to/models:/models ct2s-llamacpp-bench \
+#     /models/nllb-1.3b-q8_0.gguf
+
+# --- Build stage ---
+FROM rust:1.86-bookworm AS builder
+
+RUN apt-get update && apt-get install -y \
+    cmake \
+    g++ \
+    libgomp1 \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . .
+
+# Build with llamacpp feature only (no ct2rs dependency).
+# GGML_NATIVE=ON is auto-detected by cmake, enabling host CPU's SIMD.
+RUN cargo build \
+    --no-default-features \
+    --features "llamacpp" \
+    --release \
+    --bin ctranslate2-server \
+    --bin benchmark
+
+# --- Runtime stage ---
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y \
+    libgomp1 \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /src/target/release/ctranslate2-server /usr/local/bin/
+COPY --from=builder /src/target/release/benchmark /usr/local/bin/
+COPY scripts/bench_intel.sh /usr/local/bin/
+
+EXPOSE 8080
+
+ENTRYPOINT ["ctranslate2-server", \
+    "--backend", "llamacpp", \
+    "--model-type", "nllb", \
+    "--target-lang", "rus_Cyrl", \
+    "--source-lang", "eng_Latn", \
+    "--host", "0.0.0.0", \
+    "--port", "8080"]
+# User provides --model-path via CMD or additional args
+
+# --- Benchmark image ---
+FROM runtime AS bench
+ENTRYPOINT ["bench_intel.sh"]
+# Usage: docker run --rm -v /path/to/models:/models ct2s-llamacpp-bench /models/nllb-1.3b-q8_0.gguf
